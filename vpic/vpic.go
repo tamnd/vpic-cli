@@ -1,35 +1,112 @@
 // Package vpic is the library behind the vpic command line:
-// the HTTP client, request shaping, and the typed data models for vpic.
+// the HTTP client, request shaping, and the typed data models for the NHTSA
+// Vehicle Product Information Catalog (VPIC) API.
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
+// transient failures (429 and 5xx) that any public API throws under load.
 // Build your endpoint calls and JSON decoding on top of it.
 package vpic
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to vpic. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "vpic/dev (+https://github.com/tamnd/vpic-cli)"
+// DefaultUserAgent identifies the client to VPIC.
+const DefaultUserAgent = "vpic-cli/dev (+https://github.com/tamnd/vpic-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at vpic.com; change it once you
-// know the real endpoints you want to read.
-const Host = "vpic.com"
+// Host is the NHTSA VPIC API host.
+const Host = "vpic.nhtsa.dot.gov"
 
 // BaseURL is the root every request is built from.
 const BaseURL = "https://" + Host
 
-// Client talks to vpic over HTTP.
+// Make is a vehicle manufacturer.
+type Make struct {
+	ID   int    `kit:"id" json:"make_id"`
+	Name string `json:"make_name"`
+}
+
+// Model is a vehicle model for a given make and year.
+type Model struct {
+	MakeID   int    `json:"make_id"`
+	MakeName string `json:"make_name"`
+	ModelID  int    `kit:"id" json:"model_id"`
+	Name     string `json:"model_name"`
+}
+
+// VINDecode holds the decoded fields from a VIN lookup.
+type VINDecode struct {
+	VIN             string `kit:"id" json:"vin"`
+	Make            string `json:"make"`
+	Model           string `json:"model"`
+	ModelYear       string `json:"model_year"`
+	BodyClass       string `json:"body_class"`
+	VehicleType     string `json:"vehicle_type"`
+	DriveType       string `json:"drive_type"`
+	FuelTypePrimary string `json:"fuel_type_primary"`
+	EngineHP        string `json:"engine_hp"`
+	EngineModel     string `json:"engine_model"`
+	Displacement    string `json:"displacement_l"`
+	PlantCity       string `json:"plant_city"`
+	PlantCountry    string `json:"plant_country"`
+}
+
+// VehicleType is a vehicle type for a given make.
+type VehicleType struct {
+	ID   int    `kit:"id" json:"type_id"`
+	Name string `json:"type_name"`
+}
+
+// wire types
+
+type wireResponse struct {
+	Count   int               `json:"Count"`
+	Message string            `json:"Message"`
+	Results []json.RawMessage `json:"Results"`
+}
+
+type wireMake struct {
+	MakeID   int    `json:"Make_ID"`
+	MakeName string `json:"Make_Name"`
+}
+
+type wireModel struct {
+	MakeID    int    `json:"Make_ID"`
+	MakeName  string `json:"Make_Name"`
+	ModelID   int    `json:"Model_ID"`
+	ModelName string `json:"Model_Name"`
+}
+
+type wireVINResult struct {
+	ABS             string `json:"ABS"`
+	BodyClass       string `json:"BodyClass"`
+	Make            string `json:"Make"`
+	Model           string `json:"Model"`
+	ModelYear       string `json:"ModelYear"`
+	PlantCity       string `json:"PlantCity"`
+	PlantCountry    string `json:"PlantCountry"`
+	VehicleType     string `json:"VehicleType"`
+	DriveType       string `json:"DriveType"`
+	FuelTypePrimary string `json:"FuelTypePrimary"`
+	EngineHP        string `json:"EngineHP"`
+	EngineModel     string `json:"EngineModel"`
+	DisplacementL   string `json:"DisplacementL"`
+	ErrorCode       string `json:"ErrorCode"`
+}
+
+type wireVehicleType struct {
+	VehicleTypeId   int    `json:"VehicleTypeId"`
+	VehicleTypeName string `json:"VehicleTypeName"`
+}
+
+// Client talks to the NHTSA VPIC API over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
@@ -40,21 +117,21 @@ type Client struct {
 	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
+// NewClient returns a Client with sensible defaults: a 30s timeout, a 300ms
 // minimum gap between requests, and five retries on transient errors.
 func NewClient() *Client {
 	return &Client{
 		HTTP:      &http.Client{Timeout: 30 * time.Second},
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
+		Rate:      300 * time.Millisecond,
 		Retries:   5,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
+// get fetches url and returns the response body. It paces and retries according
 // to the client's settings. The caller owns nothing extra; the body is read
 // fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
@@ -123,48 +200,32 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on vpic.com. It is a stand-in for the typed records you
-// will model from the real vpic endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `vpic cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
-}
-
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
+// getResults fetches url and decodes the Results array from the wire response.
+func (c *Client) getResults(ctx context.Context, url string) ([]json.RawMessage, error) {
+	body, err := c.get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+	var resp wireResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Results, nil
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
+// ListMakes returns all vehicle makes, truncated to limit (0 = no limit).
+func (c *Client) ListMakes(ctx context.Context, limit int) ([]Make, error) {
+	results, err := c.getResults(ctx, BaseURL+"/api/vehicles/GetAllMakes?format=json")
 	if err != nil {
 		return nil, err
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
+	var out []Make
+	for _, raw := range results {
+		var w wireMake
+		if err := json.Unmarshal(raw, &w); err != nil {
 			continue
 		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
+		out = append(out, Make{ID: w.MakeID, Name: w.MakeName})
 		if limit > 0 && len(out) >= limit {
 			break
 		}
@@ -172,29 +233,81 @@ func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// GetModels returns models for a given make and model year.
+func (c *Client) GetModels(ctx context.Context, make string, year int) ([]Model, error) {
+	url := fmt.Sprintf("%s/api/vehicles/GetModelsForMakeYear/make/%s/modelyear/%d?format=json",
+		BaseURL, make, year)
+	results, err := c.getResults(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return out
+	var out []Model
+	for _, raw := range results {
+		var w wireModel
+		if err := json.Unmarshal(raw, &w); err != nil {
+			continue
+		}
+		out = append(out, Model{
+			MakeID:   w.MakeID,
+			MakeName: w.MakeName,
+			ModelID:  w.ModelID,
+			Name:     w.ModelName,
+		})
+	}
+	return out, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// DecodeVIN decodes a VIN number and returns the key fields.
+// ErrorCode "0" = success, "6" = invalid VIN, "8" = check-digit mismatch (usable),
+// "11" = incomplete VIN (returns error).
+func (c *Client) DecodeVIN(ctx context.Context, vin string) (*VINDecode, error) {
+	url := fmt.Sprintf("%s/api/vehicles/DecodeVinValues/%s?format=json", BaseURL, vin)
+	results, err := c.getResults(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return s
+	if len(results) == 0 {
+		return nil, fmt.Errorf("no results for VIN %s", vin)
+	}
+	var w wireVINResult
+	if err := json.Unmarshal(results[0], &w); err != nil {
+		return nil, err
+	}
+	// Check for fatal error codes
+	if strings.HasPrefix(w.ErrorCode, "11") {
+		return nil, fmt.Errorf("incomplete VIN %s", vin)
+	}
+	return &VINDecode{
+		VIN:             vin,
+		Make:            w.Make,
+		Model:           w.Model,
+		ModelYear:       w.ModelYear,
+		BodyClass:       w.BodyClass,
+		VehicleType:     w.VehicleType,
+		DriveType:       w.DriveType,
+		FuelTypePrimary: w.FuelTypePrimary,
+		EngineHP:        w.EngineHP,
+		EngineModel:     w.EngineModel,
+		Displacement:    w.DisplacementL,
+		PlantCity:       w.PlantCity,
+		PlantCountry:    w.PlantCountry,
+	}, nil
+}
+
+// GetVehicleTypes returns vehicle types for a given make.
+func (c *Client) GetVehicleTypes(ctx context.Context, make string) ([]VehicleType, error) {
+	url := fmt.Sprintf("%s/api/vehicles/GetVehicleTypesForMake/%s?format=json", BaseURL, make)
+	results, err := c.getResults(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	var out []VehicleType
+	for _, raw := range results {
+		var w wireVehicleType
+		if err := json.Unmarshal(raw, &w); err != nil {
+			continue
+		}
+		out = append(out, VehicleType{ID: w.VehicleTypeId, Name: w.VehicleTypeName})
+	}
+	return out, nil
 }
